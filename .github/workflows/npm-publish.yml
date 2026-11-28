@@ -1,22 +1,189 @@
-name: NPM Publish
+name: Release
 
 on:
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (for example, v1.7.0)"
+        required: true
+        type: string
+  pull_request:
+    branches: [main]
+    paths: [package.json, package-lock.json]
+    types: [closed]
 
-permissions:
-  id-token: write
-  contents: read
+permissions: {}
 
 jobs:
-  build:
+  prepare:
+    name: Open version bump PR
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: prepare-release-${{ inputs.version }}
+    permissions:
+      contents: write
+      pull-requests: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Prepare the release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.version }}
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Enter a release tag in the form v1.7.0."
+            exit 1
+          fi
+
+          branch="codex/release/$TAG"
+          existing_pr=$(gh pr list --head "$branch" --base main --json url --jq '.[0].url // empty')
+          if [[ -n "$existing_pr" ]]; then
+            echo "Release PR already open: $existing_pr" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          version=${TAG#v}
+          current=$(node -p "require('./package.json').version")
+          if [[ "$version" == "$current" || "$(printf '%s\n' "$version" "$current" | sort -V | tail -n 1)" != "$version" ]]; then
+            echo "::error::Version $version must be greater than the current version $current."
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            echo "::error::Tag $TAG already exists."
+            exit 1
+          fi
+
+          npm version "$version" --no-git-tag-version
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+      - name: Check the version bump
+        if: steps.version.outputs.branch != ''
+        run: |
+          npm ci
+          npm run build
+          npm test
+          npm run typecheck
+      - name: Commit and open the pull request
+        if: steps.version.outputs.branch != ''
+        env:
+          BRANCH: ${{ steps.version.outputs.branch }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.version }}
+        run: |
+          remote_branch="refs/remotes/origin/$BRANCH"
+          if git show-ref --verify --quiet "$remote_branch"; then
+            # Reuse the branch if an earlier run pushed it but did not open a PR.
+            if ! git diff --quiet "$remote_branch" -- package.json package-lock.json ||
+               ! git diff --quiet "origin/main...$remote_branch" -- . ':(exclude)package.json' ':(exclude)package-lock.json'; then
+              echo "::error::The existing release branch differs from the prepared version bump."
+              exit 1
+            fi
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- package.json package-lock.json
+            git commit -m "Bump version to ${TAG#v}"
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
+
+          pr_url=$(gh pr create --base main --head "$BRANCH" --title "Release $TAG" \
+            --body "Merging this pull request publishes $TAG to npm and creates the GitHub Release.")
+          echo "Release PR: $pr_url" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish release
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.ref == 'refs/heads/main' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'github-actions[bot]' &&
+      startsWith(github.event.pull_request.head.ref, 'codex/release/')
+    concurrency:
+      group: publish-release
+      queue: max
+    permissions:
+      contents: write
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org/
-      - run: npm ci
-      - run: npm run build
-      - run: npm publish --access public
+      - name: Verify the release version
+        id: version
+        env:
+          RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          lock_version=$(node -p "require('./package-lock.json').version")
+          lock_root_version=$(node -p "require('./package-lock.json').packages[''].version")
+          tag="v$version"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ||
+                "$RELEASE_BRANCH" != "codex/release/$tag" ||
+                "$lock_version" != "$version" || "$lock_root_version" != "$version" ]]; then
+            echo "::error::The release branch, package version, and lockfile version must agree."
+            exit 1
+          fi
+
+          commit=$(git rev-parse HEAD)
+          if git show-ref --verify --quiet "refs/tags/$tag" &&
+             [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$commit" ]]; then
+            echo "::error::Tag $tag points to a different commit."
+            exit 1
+          fi
+
+          name=$(node -p "require('./package.json').name")
+          versions=$(npm view "$name" versions --json --prefer-online)
+          if jq -e --arg version "$version" 'index($version) != null' <<< "$versions" > /dev/null; then
+            published_commit=$(npm view "$name@$version" gitHead --json --prefer-online)
+            if [[ "$published_commit" != "\"$commit\"" ]]; then
+              echo "::error::npm already has $name@$version from a different commit."
+              exit 1
+            fi
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Build and check the merged version
+        if: steps.version.outputs.published != 'true'
+        run: |
+          npm ci
+          npm run build
+          npm test
+          npm run typecheck
+      - name: Tag the merged commit
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git tag "$TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+      - name: Publish to npm
+        if: steps.version.outputs.published != 'true'
+        # The check step already ran the commands in prepublishOnly.
+        run: npm publish --access public --ignore-scripts
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" == true ]]; then
+              gh release edit "$TAG" --draft=false --verify-tag
+            fi
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          fi
