@@ -7,64 +7,156 @@ on:
         description: "Release tag (for example, v1.7.0)"
         required: true
         type: string
-  pull_request:
+  push:
     branches: [main]
     paths: [package.json, package-lock.json]
-    types: [closed]
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && 'publish' || inputs.version }}
+  queue: max
+
 jobs:
-  prepare:
-    name: Open version bump PR
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    concurrency:
-      group: prepare-release-${{ inputs.version }}
-    permissions:
-      contents: write
-      pull-requests: write
+  identify:
+    if: github.ref == 'refs/heads/main' && !github.event.forced
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Prepare the release
+      - name: Identify the requested or merged release
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.version }}
-        run: bash .github/scripts/release.sh prepare "$TAG"
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            branch=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+              jq -sr --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
+                .[][] | select(.merged_at and .merge_commit_sha == $sha and
+                  .base.ref == "main" and .head.repo.full_name == $repo and
+                  .user.login == "github-actions[bot]" and (.head.ref | startswith("release/")))
+                | .head.ref')
+            [[ -n "$branch" ]] || exit 0
+            TAG=${branch#release/}
+          fi
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo '::error::Enter a stable release tag such as v1.7.0.'
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-  publish:
-    name: Publish release
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.merged == true &&
-      github.ref == 'refs/heads/main' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.login == 'github-actions[bot]' &&
-      startsWith(github.event.pull_request.head.ref, 'release/')
-    concurrency:
-      group: publish-release
-      queue: max
-    permissions:
-      contents: write
-      id-token: write
+  check:
+    needs: identify
+    if: needs.identify.outputs.tag != ''
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.identify.outputs.tag }}
+    outputs:
+      state: ${{ steps.registry.outputs.state }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.event.before || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org/
-      - name: Publish the release
+      - name: Prepare version bump
+        if: github.event_name == 'workflow_dispatch'
+        run: bash .github/scripts/release.sh bump "$TAG"
+      - name: Verify the complete change to main
+        if: github.event_name == 'push'
+        run: bash .github/scripts/release.sh verify "$TAG" "$GITHUB_SHA"
+      - name: Check for a previous publication
+        if: github.event_name == 'push'
+        id: registry
+        run: |
+          state=$(bash .github/scripts/release.sh state "$TAG")
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+      - name: Check the package
+        if: steps.registry.outputs.state != 'published'
+        run: |
+          npm ci
+          npm run build
+          npm test
+          npm run typecheck
+      - name: Pack the checked release
+        if: steps.registry.outputs.state == 'unpublished'
+        run: bash .github/scripts/release.sh pack "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@v4
+        if: steps.registry.outputs.state == 'unpublished'
+        with:
+          name: release-package
+          path: ${{ runner.temp }}/release/package.tgz
+          if-no-files-found: error
+          overwrite: true
+
+  open-pr:
+    needs: [identify, check]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Open the version bump PR
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
-        run: bash .github/scripts/release.sh publish "$RELEASE_BRANCH"
+          TAG: ${{ needs.identify.outputs.tag }}
+        run: bash .github/scripts/release.sh open-pr "$TAG"
+
+  publish:
+    needs: [identify, check]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        if: needs.check.outputs.state == 'unpublished'
+        with:
+          name: release-package
+          path: ${{ runner.temp }}/release
+      - name: Publish the verified tarball
+        env:
+          TAG: ${{ needs.identify.outputs.tag }}
+        run: bash .github/scripts/release.sh publish "$TAG" "$RUNNER_TEMP/release/package.tgz"
+
+  release:
+    needs: [identify, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Tag the published commit and create its release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.identify.outputs.tag }}
+        run: bash .github/scripts/release.sh finish "$TAG"

@@ -1,60 +1,81 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-stable_tag_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-release_branch_prefix='release/'
-
 fail() {
   printf '::error::%s\n' "$1" >&2
   exit 1
 }
 
-check_package() {
-  npm ci
-  npm run build
-  npm test
-  npm run typecheck
+validate_tag() {
+  [[ "$1" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+    fail 'Enter a stable release tag such as v1.7.0.'
 }
 
-prepare_release() {
-  local tag="$1"
-  if [[ ! "$tag" =~ $stable_tag_pattern ]]; then
-    fail 'Enter a release tag in the form v1.7.0.'
-  fi
-
-  local branch="${release_branch_prefix}$tag"
-  local existing_pr
-  existing_pr=$(gh pr list --head "$branch" --base main --json url --jq '.[0].url // empty')
-  if [[ -n "$existing_pr" ]]; then
-    printf 'Release PR already open: %s\n' "$existing_pr" >> "${GITHUB_STEP_SUMMARY:-/dev/stdout}"
-    return
-  fi
-
-  local version="${tag#v}"
-  local current
-  current=$(node -p "require('./package.json').version")
+bump_version() {
+  local tag="$1" version="${1#v}" current
+  validate_tag "$tag"
+  current=$(jq -er .version package.json)
   if [[ "$version" == "$current" || "$(printf '%s\n' "$version" "$current" | sort -V | tail -n 1)" != "$version" ]]; then
     fail "Version $version must be greater than the current version $current."
   fi
+
+  # Only update the three version fields. This also defines the expected merge tree.
+  node --input-type=module - "$version" <<'JS'
+import { readFileSync, writeFileSync } from "node:fs"
+const version = process.argv[2]
+if (!version.split(".").every(part => Number.isSafeInteger(Number(part)))) {
+  throw new Error("Release version exceeds npm's supported integer range.")
+}
+for (const file of ["package.json", "package-lock.json"]) {
+  const manifest = JSON.parse(readFileSync(file, "utf8"))
+  manifest.version = version
+  if (file === "package-lock.json") manifest.packages[""].version = version
+  writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n")
+}
+JS
+  git add -- package.json package-lock.json
+}
+
+verify_merge() {
+  local tag="$1" merged="$2"
+  # HEAD is main immediately before the push, including for multi-commit rebases.
+  git merge-base --is-ancestor HEAD "$merged" || fail 'Release must advance main.'
+  bump_version "$tag"
+  if [[ "$(git write-tree)" != "$(git rev-parse "$merged^{tree}")" ]]; then
+    fail 'The merged changes differ from the expected manifest version bump.'
+  fi
+  git checkout --detach "$merged"
+}
+
+open_pr() {
+  local tag="$1" branch="release/$1" pulls existing_pr remote_branch
+  validate_tag "$tag"
+  pulls=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+    -f state=open -f base=main -f "head=${GITHUB_REPOSITORY%%/*}:$branch")
+  existing_pr=$(jq -c --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" \
+    '.[] | select(.head.repo.full_name == $repo and .head.ref == $branch)' <<< "$pulls")
+  if [[ -n "$existing_pr" ]]; then
+    if [[ "$(jq -r .user.login <<< "$existing_pr")" != 'github-actions[bot]' ]]; then
+      fail "An open PR from $branch belongs to a different author."
+    fi
+    printf 'Release PR already open: %s\n' "$(jq -r .html_url <<< "$existing_pr")" >> "${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+    return
+  fi
+
   if git show-ref --verify --quiet "refs/tags/$tag"; then
     fail "Tag $tag already exists."
   fi
-
-  npm version "$version" --no-git-tag-version
-  check_package
-
-  local remote_branch="refs/remotes/origin/$branch"
+  bump_version "$tag"
+  remote_branch="refs/remotes/origin/$branch"
   if git show-ref --verify --quiet "$remote_branch"; then
-    # Reuse the branch if an earlier run pushed it but did not open a PR.
-    if ! git diff --quiet "$remote_branch" -- package.json package-lock.json ||
-       ! git diff --quiet "origin/main...$remote_branch" -- . ':(exclude)package.json' ':(exclude)package-lock.json'; then
+    if ! git diff --quiet --cached "$remote_branch" -- package.json package-lock.json ||
+       ! git diff --quiet "HEAD...$remote_branch" -- . ':(exclude)package.json' ':(exclude)package-lock.json'; then
       fail 'The existing release branch differs from the prepared version bump.'
     fi
   else
     git config user.name 'github-actions[bot]'
     git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-    git add -- package.json package-lock.json
-    git commit -m "Bump version to $version"
+    git commit -m "Bump version to ${tag#v}"
     git push origin "HEAD:refs/heads/$branch"
   fi
 
@@ -64,55 +85,60 @@ prepare_release() {
   printf 'Release PR: %s\n' "$pr_url" >> "${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 }
 
-publish_release() {
-  local branch="$1"
-  local version lock_version lock_root_version
-  version=$(node -p "require('./package.json').version")
-  lock_version=$(node -p "require('./package-lock.json').version")
-  lock_root_version=$(node -p "require('./package-lock.json').packages[''].version")
-
-  local tag="v$version"
-  if [[ ! "$tag" =~ $stable_tag_pattern ||
-        "$branch" != "${release_branch_prefix}$tag" ||
-        "$lock_version" != "$version" || "$lock_root_version" != "$version" ]]; then
-    fail 'The release branch, package version, and lockfile version must agree.'
+check_tag() {
+  if git show-ref --verify --quiet "refs/tags/$1" &&
+     [[ "$(git rev-parse "refs/tags/$1^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+    fail "Tag $1 points to a different commit."
   fi
+}
 
-  local commit tag_exists=false
-  commit=$(git rev-parse HEAD)
-  if git show-ref --verify --quiet "refs/tags/$tag"; then
-    tag_exists=true
-    if [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$commit" ]]; then
-      fail "Tag $tag points to a different commit."
-    fi
-  fi
-
-  local name versions published_commit published=false
-  name=$(node -p "require('./package.json').name")
+publication_state() {
+  local tag="$1" version="${1#v}" name versions found published_commit
+  validate_tag "$tag"
+  [[ "$(jq -er .version package.json)" == "$version" ]] || fail 'Release version mismatch.'
+  check_tag "$tag"
+  name=$(jq -er .name package.json)
   versions=$(npm view "$name" versions --json --prefer-online)
-  if jq -e --arg version "$version" 'index($version) != null' <<< "$versions" > /dev/null; then
+  found=$(jq -er --arg version "$version" '
+    if type != "array" then error("Expected a version list")
+    elif index($version) != null then "published" else "unpublished" end' <<< "$versions")
+  if [[ "$found" == published ]]; then
     published_commit=$(npm view "$name@$version" gitHead --json --prefer-online | jq -r .)
-    if [[ "$published_commit" != "$commit" ]]; then
-      fail "npm already has $name@$version from a different commit."
-    fi
-    published=true
-  else
-    check_package
+    [[ "$published_commit" == "$(git rev-parse HEAD)" ]] || fail "npm has $name@$version from a different commit."
   fi
+  publication_status="$found"
+}
 
-  if [[ "$tag_exists" == false ]]; then
+pack_release() {
+  local directory="$1" filename
+  mkdir -p "$directory"
+  # npm does not add gitHead when publishing an existing tarball.
+  npm pkg set "gitHead=$(git rev-parse HEAD)"
+  filename=$(npm pack --ignore-scripts --pack-destination "$directory" --json | jq -er '.[0].filename')
+  mv "$directory/$filename" "$directory/package.tgz"
+}
+
+publish_package() {
+  local tag="$1" tarball="$2" expected actual
+  publication_state "$tag"
+  if [[ "$publication_status" == published ]]; then return; fi
+
+  expected=$(jq -Sc --arg commit "$(git rev-parse HEAD)" '. + {gitHead: $commit}' package.json)
+  actual=$(tar -xOzf "$tarball" package/package.json | jq -Scs 'if length == 1 then .[0] else null end')
+  [[ "$expected" == "$actual" ]] || fail 'Packed manifest differs from the verified release.'
+  npm publish "$tarball" --access public --ignore-scripts --registry=https://registry.npmjs.org/
+}
+
+finish_release() {
+  local tag="$1" draft
+  check_tag "$tag"
+  if ! git show-ref --verify --quiet "refs/tags/$tag"; then
     git tag "$tag"
     git push origin "refs/tags/$tag"
   fi
-  if [[ "$published" == false ]]; then
-    # The check already ran the commands in prepublishOnly.
-    npm publish --access public --ignore-scripts
-  fi
-
-  local draft
   if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
     if [[ "$draft" == true ]]; then
-      gh release edit "$tag" --draft=false --verify-tag
+      gh release edit "$tag" --draft=false --tag "$tag" --verify-tag
     fi
   else
     gh release create "$tag" --verify-tag --title "$tag" --generate-notes
@@ -120,7 +146,12 @@ publish_release() {
 }
 
 case "${1:-}" in
-  prepare) prepare_release "${2:?Pass a release tag such as v1.7.0.}" ;;
-  publish) publish_release "${2:?Pass the merged release branch.}" ;;
-  *) fail 'Usage: bash .github/scripts/release.sh prepare <tag> | publish <branch>' ;;
+  bump) bump_version "$2" ;;
+  verify) verify_merge "$2" "$3" ;;
+  open-pr) open_pr "$2" ;;
+  state) publication_state "$2"; echo "$publication_status" ;;
+  pack) pack_release "$2" ;;
+  publish) publish_package "$2" "$3" ;;
+  finish) finish_release "$2" ;;
+  *) fail 'Unknown release command.' ;;
 esac
